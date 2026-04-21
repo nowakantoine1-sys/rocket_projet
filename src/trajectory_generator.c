@@ -1,5 +1,4 @@
-#include "rocket_api.h"
-#include <math.h>
+#include "utils.h"
  
 /*
 Input:
@@ -51,5 +50,4 @@ void generate_trajectory(const PlanningProblem *problem, Trajectory *trajectory)
     trajectory->graph_edge_count = 1;
     trajectory->graph_edges[0][0] = 0;
     trajectory->graph_edges[0][1] = 1;
-}
- 
+}  
