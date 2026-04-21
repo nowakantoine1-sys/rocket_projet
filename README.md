@@ -1,5 +1,5 @@
 # Nowak Antoine et Gaspard 
-# Rocket Control Project
+# Rocket Control Project,
 
 The goal of this project is to build navigation algorithm for a 2D rocket navigating an asteroid field.
 
