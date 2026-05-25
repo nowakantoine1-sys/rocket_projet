@@ -1,186 +1,263 @@
 #include "rocket_api.h"
 #include <math.h>
+#include <string.h>
 #include <stdlib.h>
-#include <float.h>
-#include <time.h>
 
-static double distance(Vec2 a, Vec2 b) {
-    return sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
+#define CELL 16.0
+#define GRID_MAXCOLS 160
+#define GRID_MAXROWS 120
+#define GRID_MAXCELLS (GRID_MAXCOLS * GRID_MAXROWS)
+#define CLEARANCE 10.0
+#define MOVING_PAD 16.0
+#define LOS_MARGIN 5.0
+#define BIG 1.0e18
+
+static unsigned char g_blocked[GRID_MAXCELLS];
+static double g_score[GRID_MAXCELLS];
+static int g_from[GRID_MAXCELLS];
+static unsigned char g_closed[GRID_MAXCELLS];
+static unsigned char g_seen[GRID_MAXCELLS];
+static int g_node_idx[GRID_MAXCELLS];
+static int g_reached[GRID_MAXCELLS];
+static int g_reached_n;
+static double g_heap_f[GRID_MAXCELLS];
+static int g_heap_c[GRID_MAXCELLS];
+static int g_heap_n;
+static int g_cols, g_rows, g_cells;
+
+static inline int in_grid(int cx, int cy) {
+    return cx >= 0 && cy >= 0 && cx < g_cols && cy < g_rows;
 }
+static inline int cidx(int cx, int cy) { return cy * g_cols + cx; }
+static inline double cell_cx(int cx) { return (cx + 0.5) * CELL; }
+static inline double cell_cy(int cy) { return (cy + 0.5) * CELL; }
 
-static int is_in_bounds(Vec2 point, double width, double height) {
-    return point.x >= 0 && point.x <= width && point.y >= 0 && point.y <= height;
-}
-
-static Vec2 predict_obstacle_position(const Obstacle *obs, double time) {
-    Vec2 pos;
-    pos.x = obs->center.x + obs->velocity.x * time;
-    pos.y = obs->center.y + obs->velocity.y * time;
-    return pos;
-}
-
-static int collides_with_obstacle(Vec2 point, const Obstacle *obs, double rocket_radius, double time) {
-    Vec2 obs_pos = obs->center;
-    if (obs->is_moving) {
-        obs_pos = predict_obstacle_position(obs, time);
+static void heap_push(double f, int c) {
+    int i = g_heap_n++;
+    g_heap_f[i] = f; g_heap_c[i] = c;
+    while (i > 0) {
+        int p = (i - 1) / 2;
+        if (g_heap_f[p] <= g_heap_f[i]) break;
+        double tf = g_heap_f[p]; g_heap_f[p] = g_heap_f[i]; g_heap_f[i] = tf;
+        int tc = g_heap_c[p]; g_heap_c[p] = g_heap_c[i]; g_heap_c[i] = tc;
+        i = p;
     }
-    return distance(point, obs_pos) < (obs->radius + rocket_radius + 10.0);
 }
 
-static int segment_collides(Vec2 start, Vec2 end, const PlanningProblem *problem, double time) {
-    int num_checks = 20;
-    for (int i = 0; i <= num_checks; i++) {
-        double t = (double)i / (double)num_checks;
-        Vec2 point = {start.x + t * (end.x - start.x), start.y + t * (end.y - start.y)};
-        if (!is_in_bounds(point, problem->width, problem->height)) return 1;
-        for (int j = 0; j < problem->obstacle_count; j++) {
-            if (collides_with_obstacle(point, &problem->obstacles[j], problem->rocket_radius, time)) return 1;
+static int heap_pop(double *f_out) {
+    if (g_heap_n == 0) return -1;
+    int best_c = g_heap_c[0];
+    *f_out = g_heap_f[0];
+    g_heap_n--;
+    g_heap_f[0] = g_heap_f[g_heap_n];
+    g_heap_c[0] = g_heap_c[g_heap_n];
+    int i = 0;
+    for (;;) {
+        int l = 2 * i + 1, r = 2 * i + 2, m = i;
+        if (l < g_heap_n && g_heap_f[l] < g_heap_f[m]) m = l;
+        if (r < g_heap_n && g_heap_f[r] < g_heap_f[m]) m = r;
+        if (m == i) break;
+        double tf = g_heap_f[m]; g_heap_f[m] = g_heap_f[i]; g_heap_f[i] = tf;
+        int tc = g_heap_c[m]; g_heap_c[m] = g_heap_c[i]; g_heap_c[i] = tc;
+        i = m;
+    }
+    return best_c;
+}
+
+static double heuristic(int cx, int cy, int gx, int gy) {
+    double dx = fabs((double)(cx - gx));
+    double dy = fabs((double)(cy - gy));
+    double mn = dx < dy ? dx : dy;
+    return (dx + dy + (1.41421356237 - 2.0) * mn) * CELL;
+}
+
+static void build_occupancy(const PlanningProblem *p) {
+    memset(g_blocked, 0, (size_t)g_cells);
+    double rr = p->rocket_radius;
+    for (int k = 0; k < p->obstacle_count; ++k) {
+        double ox = p->obstacles[k].center.x;
+        double oy = p->obstacles[k].center.y;
+        double pad = CLEARANCE + (p->obstacles[k].is_moving ? MOVING_PAD : 0.0);
+        double R = p->obstacles[k].radius + rr + pad;
+        int cx0 = (int)floor((ox - R) / CELL);
+        int cx1 = (int)floor((ox + R) / CELL);
+        int cy0 = (int)floor((oy - R) / CELL);
+        int cy1 = (int)floor((oy + R) / CELL);
+        double R2 = R * R;
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            if (cy < 0 || cy >= g_rows) continue;
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                if (cx < 0 || cx >= g_cols) continue;
+                double dx = cell_cx(cx) - ox;
+                double dy = cell_cy(cy) - oy;
+                if (dx * dx + dy * dy <= R2) g_blocked[cidx(cx, cy)] = 1;
+            }
         }
     }
-    return 0;
 }
 
-static Vec2 random_point(double width, double height) {
-    Vec2 point = {((double)rand() / RAND_MAX) * width, ((double)rand() / RAND_MAX) * height};
-    return point;
-}
-
-static int find_nearest_node(Vec2 point, Vec2 *nodes, int node_count) {
-    int nearest = 0;
-    double min_dist = distance(point, nodes[0]);
-    for (int i = 1; i < node_count; i++) {
-        double dist = distance(point, nodes[i]);
-        if (dist < min_dist) {
-            min_dist = dist;
-            nearest = i;
+static int nearest_free(int cx, int cy) {
+    if (cx < 0) cx = 0;
+    if (cx >= g_cols) cx = g_cols - 1;
+    if (cy < 0) cy = 0;
+    if (cy >= g_rows) cy = g_rows - 1;
+    if (in_grid(cx, cy) && !g_blocked[cidx(cx, cy)]) return cidx(cx, cy);
+    int maxr = g_cols > g_rows ? g_cols : g_rows;
+    for (int r = 1; r <= maxr; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (abs(dx) != r && abs(dy) != r) continue;
+                int nx = cx + dx, ny = cy + dy;
+                if (in_grid(nx, ny) && !g_blocked[cidx(nx, ny)]) return cidx(nx, ny);
+            }
         }
     }
-    return nearest;
+    return cidx(cx, cy);
 }
 
-static Vec2 steer(Vec2 from, Vec2 target, double max_distance) {
-    double dist = distance(from, target);
-    if (dist <= max_distance) return target;
-    Vec2 new_point;
-    double ratio = max_distance / dist;
-    new_point.x = from.x + (target.x - from.x) * ratio;
-    new_point.y = from.y + (target.y - from.y) * ratio;
-    return new_point;
+static int los_clear(const PlanningProblem *p, double x0, double y0, double x1, double y1) {
+    double rr = p->rocket_radius;
+    if (x0 < rr || x0 > p->width - rr || y0 < rr || y0 > p->height - rr) return 0;
+    if (x1 < rr || x1 > p->width - rr || y1 < rr || y1 > p->height - rr) return 0;
+    double sx = x1 - x0, sy = y1 - y0;
+    double seg2 = sx * sx + sy * sy;
+    for (int k = 0; k < p->obstacle_count; ++k) {
+        double cx = p->obstacles[k].center.x;
+        double cy = p->obstacles[k].center.y;
+        double pad = LOS_MARGIN + (p->obstacles[k].is_moving ? MOVING_PAD : 0.0);
+        double R = p->obstacles[k].radius + rr + pad;
+        double t = 0.0;
+        if (seg2 > 1e-9) {
+            t = ((cx - x0) * sx + (cy - y0) * sy) / seg2;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+        }
+        double px = x0 + t * sx, py = y0 + t * sy;
+        double dx = px - cx, dy = py - cy;
+        if (dx * dx + dy * dy < R * R) return 0;
+    }
+    return 1;
 }
-
-typedef struct {
-    int parent;
-    double cost;
-} TreeNode;
 
 void generate_trajectory(const PlanningProblem *problem, Trajectory *trajectory) {
-    static Trajectory cached_trajectory;
-    static int has_cache = 0;
-    static int frames_since_replan = 0;
-    const int REPLAN_INTERVAL = 30;
-    frames_since_replan++;
-    int should_replan = 0;
-    if (!has_cache || frames_since_replan >= REPLAN_INTERVAL) {
-        should_replan = 1;
-    } else {
-        Vec2 pos = {problem->state.x, problem->state.y};
-        if (distance(pos, problem->goal) < 50.0) should_replan = 0;
+    g_cols = (int)(problem->width / CELL); if (g_cols > GRID_MAXCOLS) g_cols = GRID_MAXCOLS;
+    g_rows = (int)(problem->height / CELL); if (g_rows > GRID_MAXROWS) g_rows = GRID_MAXROWS;
+    if (g_cols < 1) g_cols = 1;
+    if (g_rows < 1) g_rows = 1;
+    g_cells = g_cols * g_rows;
+    build_occupancy(problem);
+    for (int i = 0; i < g_cells; ++i) {
+        g_score[i] = BIG;
+        g_from[i] = -1;
+        g_closed[i] = 0;
+        g_seen[i] = 0;
+        g_node_idx[i] = -1;
     }
-    if (should_replan) {
-        frames_since_replan = 0;
-        static int initialized = 0;
-        if (!initialized) {
-            srand(time(NULL));
-            initialized = 1;
-        }
-        trajectory->waypoint_count = 0;
-        trajectory->graph_node_count = 0;
-        trajectory->graph_edge_count = 0;
-        Vec2 start = {problem->state.x, problem->state.y};
-        Vec2 goal = problem->goal;
-        const int MAX_ITERATIONS = 1000;
-        const double STEP_SIZE = 50.0;
-        const double GOAL_RADIUS = 50.0;
-        const double REWIRE_RADIUS = 80.0;
-        const double GOAL_BIAS = 0.1;
-        Vec2 nodes[MAX_GRAPH_NODES];
-        TreeNode tree[MAX_GRAPH_NODES];
-        int node_count = 0;
-        nodes[0] = start;
-        tree[0].parent = -1;
-        tree[0].cost = 0.0;
-        node_count = 1;
-        int goal_node = -1;
-        for (int iter = 0; iter < MAX_ITERATIONS && node_count < MAX_GRAPH_NODES - 1; iter++) {
-            Vec2 random = (((double)rand() / RAND_MAX) < GOAL_BIAS) ? goal : random_point(problem->width, problem->height);
-            int nearest_idx = find_nearest_node(random, nodes, node_count);
-            Vec2 nearest = nodes[nearest_idx];
-            Vec2 new_node = steer(nearest, random, STEP_SIZE);
-            if (segment_collides(nearest, new_node, problem, 0.0)) continue;
-            int new_idx = node_count;
-            nodes[new_idx] = new_node;
-            tree[new_idx].parent = nearest_idx;
-            tree[new_idx].cost = tree[nearest_idx].cost + distance(nearest, new_node);
-            node_count++;
-            for (int i = 0; i < node_count - 1; i++) {
-                if (distance(nodes[i], new_node) < REWIRE_RADIUS) {
-                    double new_cost = tree[i].cost + distance(nodes[i], new_node);
-                    if (new_cost < tree[new_idx].cost && !segment_collides(nodes[i], new_node, problem, 0.0)) {
-                        tree[new_idx].parent = i;
-                        tree[new_idx].cost = new_cost;
-                    }
+    g_reached_n = 0;
+    g_heap_n = 0;
+    double sx = problem->state.x, sy = problem->state.y;
+    double gx = problem->goal.x, gy = problem->goal.y;
+    int s_cell = nearest_free((int)floor(sx / CELL), (int)floor(sy / CELL));
+    int g_cell = nearest_free((int)floor(gx / CELL), (int)floor(gy / CELL));
+    int gcx = g_cell % g_cols, gcy = g_cell / g_cols;
+    g_score[s_cell] = 0.0;
+    g_seen[s_cell] = 1;
+    g_reached[g_reached_n++] = s_cell;
+    heap_push(heuristic(s_cell % g_cols, s_cell / g_cols, gcx, gcy), s_cell);
+    static const int DX[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int DY[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    int found = 0;
+    double fpop;
+    while (g_heap_n > 0) {
+        int c = heap_pop(&fpop);
+        if (c < 0) break;
+        if (g_closed[c]) continue;
+        g_closed[c] = 1;
+        if (c == g_cell) { found = 1; break; }
+        int cx = c % g_cols, cy = c / g_cols;
+        for (int d = 0; d < 8; ++d) {
+            int nx = cx + DX[d], ny = cy + DY[d];
+            if (!in_grid(nx, ny)) continue;
+            int nc = cidx(nx, ny);
+            if (g_blocked[nc]) continue;
+            if (DX[d] && DY[d]) {
+                if (g_blocked[cidx(cx + DX[d], cy)] || g_blocked[cidx(cx, cy + DY[d])]) continue;
+            }
+            double step = (DX[d] && DY[d]) ? CELL * 1.41421356237 : CELL;
+            double tentative = g_score[c] + step;
+            if (tentative < g_score[nc]) {
+                g_score[nc] = tentative;
+                g_from[nc] = c;
+                if (!g_seen[nc]) {
+                    g_seen[nc] = 1;
+                    if (g_reached_n < g_cells) g_reached[g_reached_n++] = nc;
                 }
-            }
-            for (int i = 0; i < node_count - 1; i++) {
-                if (distance(nodes[i], new_node) < REWIRE_RADIUS) {
-                    double new_cost = tree[new_idx].cost + distance(new_node, nodes[i]);
-                    if (new_cost < tree[i].cost && !segment_collides(new_node, nodes[i], problem, 0.0)) {
-                        tree[i].parent = new_idx;
-                        tree[i].cost = new_cost;
-                    }
-                }
-            }
-            if (distance(new_node, goal) < GOAL_RADIUS) {
-                if (goal_node == -1 || tree[new_idx].cost < tree[goal_node].cost) goal_node = new_idx;
+                heap_push(tentative + heuristic(nx, ny, gcx, gcy), nc);
             }
         }
-        if (goal_node != -1) {
-            int path[MAX_WAYPOINTS];
-            int path_length = 0;
-            int current = goal_node;
-            while (current != -1 && path_length < MAX_WAYPOINTS) {
-                path[path_length++] = current;
-                current = tree[current].parent;
-            }
-            for (int i = 0; i < path_length; i++) {
-                trajectory->waypoints[i] = nodes[path[path_length - 1 - i]];
-            }
-            if (path_length < MAX_WAYPOINTS) {
-                trajectory->waypoints[path_length] = goal;
-                path_length++;
-            }
-            trajectory->waypoint_count = path_length;
-        } else {
-            trajectory->waypoints[0] = start;
-            trajectory->waypoints[1] = goal;
-            trajectory->waypoint_count = 2;
-        }
-        for (int i = 0; i < node_count && i < MAX_GRAPH_NODES; i++) {
-            trajectory->graph_nodes[i] = nodes[i];
-        }
-        trajectory->graph_node_count = node_count;
-        int edge_count = 0;
-        for (int i = 1; i < node_count && edge_count < MAX_GRAPH_EDGES; i++) {
-            if (tree[i].parent >= 0) {
-                trajectory->graph_edges[edge_count][0] = tree[i].parent;
-                trajectory->graph_edges[edge_count][1] = i;
-                edge_count++;
-            }
-        }
-        trajectory->graph_edge_count = edge_count;
-        cached_trajectory = *trajectory;
-        has_cache = 1;
-    } else {
-        *trajectory = cached_trajectory;
     }
+    static double px[GRID_MAXCELLS];
+    static double py[GRID_MAXCELLS];
+    int n = 0;
+    if (found) {
+        int chain[GRID_MAXCELLS];
+        int m = 0, c = g_cell;
+        while (c != -1 && m < GRID_MAXCELLS) { chain[m++] = c; c = g_from[c]; }
+        for (int i = m - 1; i >= 0; --i) {
+            int cc = chain[i];
+            px[n] = cell_cx(cc % g_cols);
+            py[n] = cell_cy(cc / g_cols);
+            n++;
+        }
+    }
+    if (n == 0) {
+        px[0] = sx; py[0] = sy;
+        px[1] = gx; py[1] = gy;
+        n = 2;
+    } else {
+        px[0] = sx; py[0] = sy;
+        px[n - 1] = gx; py[n - 1] = gy;
+    }
+    int wc = 0;
+    trajectory->waypoints[wc].x = px[0];
+    trajectory->waypoints[wc].y = py[0];
+    wc++;
+    int i = 0;
+    while (i < n - 1 && wc < MAX_WAYPOINTS - 1) {
+        int j = n - 1;
+        while (j > i + 1 && !los_clear(problem, px[i], py[i], px[j], py[j])) j--;
+        trajectory->waypoints[wc].x = px[j];
+        trajectory->waypoints[wc].y = py[j];
+        wc++;
+        i = j;
+    }
+    if (wc < MAX_WAYPOINTS) {
+        if (trajectory->waypoints[wc - 1].x != gx || trajectory->waypoints[wc - 1].y != gy) {
+            trajectory->waypoints[wc].x = gx;
+            trajectory->waypoints[wc].y = gy;
+            wc++;
+        }
+    }
+    trajectory->waypoint_count = wc;
+    int nn = 0;
+    for (int r = 0; r < g_reached_n && nn < MAX_GRAPH_NODES; ++r) {
+        int cell = g_reached[r];
+        g_node_idx[cell] = nn;
+        trajectory->graph_nodes[nn].x = cell_cx(cell % g_cols);
+        trajectory->graph_nodes[nn].y = cell_cy(cell / g_cols);
+        nn++;
+    }
+    int ec = 0;
+    for (int r = 0; r < g_reached_n; ++r) {
+        int cell = g_reached[r];
+        if (g_node_idx[cell] < 0) continue;
+        int parent = g_from[cell];
+        if (parent >= 0 && g_node_idx[parent] >= 0 && ec < MAX_GRAPH_EDGES) {
+            trajectory->graph_edges[ec][0] = g_node_idx[cell];
+            trajectory->graph_edges[ec][1] = g_node_idx[parent];
+            ec++;
+        }
+    }
+    trajectory->graph_node_count = nn;
+    trajectory->graph_edge_count = ec;
 }

@@ -1,115 +1,263 @@
 #include "rocket_api.h"
 #include <math.h>
+#include <string.h>
+#include <stdlib.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#define CELL 16.0
+#define GRID_MAXCOLS 160
+#define GRID_MAXROWS 120
+#define GRID_MAXCELLS (GRID_MAXCOLS * GRID_MAXROWS)
+#define CLEARANCE 10.0
+#define MOVING_PAD 16.0
+#define LOS_MARGIN 5.0
+#define BIG 1.0e18
 
-static double normalize_angle(double angle) {
-    while (angle > M_PI) angle -= 2.0 * M_PI;
-    while (angle < -M_PI) angle += 2.0 * M_PI;
-    return angle;
+static unsigned char g_blocked[GRID_MAXCELLS];
+static double g_score[GRID_MAXCELLS];
+static int g_from[GRID_MAXCELLS];
+static unsigned char g_closed[GRID_MAXCELLS];
+static unsigned char g_seen[GRID_MAXCELLS];
+static int g_node_idx[GRID_MAXCELLS];
+static int g_reached[GRID_MAXCELLS];
+static int g_reached_n;
+static double g_heap_f[GRID_MAXCELLS];
+static int g_heap_c[GRID_MAXCELLS];
+static int g_heap_n;
+static int g_cols, g_rows, g_cells;
+
+static inline int in_grid(int cx, int cy) {
+    return cx >= 0 && cy >= 0 && cx < g_cols && cy < g_rows;
+}
+static inline int cidx(int cx, int cy) { return cy * g_cols + cx; }
+static inline double cell_cx(int cx) { return (cx + 0.5) * CELL; }
+static inline double cell_cy(int cy) { return (cy + 0.5) * CELL; }
+
+static void heap_push(double f, int c) {
+    int i = g_heap_n++;
+    g_heap_f[i] = f; g_heap_c[i] = c;
+    while (i > 0) {
+        int p = (i - 1) / 2;
+        if (g_heap_f[p] <= g_heap_f[i]) break;
+        double tf = g_heap_f[p]; g_heap_f[p] = g_heap_f[i]; g_heap_f[i] = tf;
+        int tc = g_heap_c[p]; g_heap_c[p] = g_heap_c[i]; g_heap_c[i] = tc;
+        i = p;
+    }
 }
 
-static double distance(Vec2 a, Vec2 b) {
-    return sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
+static int heap_pop(double *f_out) {
+    if (g_heap_n == 0) return -1;
+    int best_c = g_heap_c[0];
+    *f_out = g_heap_f[0];
+    g_heap_n--;
+    g_heap_f[0] = g_heap_f[g_heap_n];
+    g_heap_c[0] = g_heap_c[g_heap_n];
+    int i = 0;
+    for (;;) {
+        int l = 2 * i + 1, r = 2 * i + 2, m = i;
+        if (l < g_heap_n && g_heap_f[l] < g_heap_f[m]) m = l;
+        if (r < g_heap_n && g_heap_f[r] < g_heap_f[m]) m = r;
+        if (m == i) break;
+        double tf = g_heap_f[m]; g_heap_f[m] = g_heap_f[i]; g_heap_f[i] = tf;
+        int tc = g_heap_c[m]; g_heap_c[m] = g_heap_c[i]; g_heap_c[i] = tc;
+        i = m;
+    }
+    return best_c;
 }
 
-static double angle_to_target(Vec2 from, Vec2 to) {
-    return atan2(to.x - from.x, -(to.y - from.y));
+static double heuristic(int cx, int cy, int gx, int gy) {
+    double dx = fabs((double)(cx - gx));
+    double dy = fabs((double)(cy - gy));
+    double mn = dx < dy ? dx : dy;
+    return (dx + dy + (1.41421356237 - 2.0) * mn) * CELL;
 }
 
-static double clamp(double value, double min, double max) {
-    if (value < min) return min;
-    if (value > max) return max;
-    return value;
-}
-
-static int find_target_waypoint(const ControlInput *input) {
-    Vec2 pos = {input->state.x, input->state.y};
-    int closest = 0;
-    double min_dist = distance(pos, input->waypoints[0]);
-    for (int i = 1; i < input->waypoint_count; i++) {
-        double dist = distance(pos, input->waypoints[i]);
-        if (dist < min_dist) {
-            min_dist = dist;
-            closest = i;
+static void build_occupancy(const PlanningProblem *p) {
+    memset(g_blocked, 0, (size_t)g_cells);
+    double rr = p->rocket_radius;
+    for (int k = 0; k < p->obstacle_count; ++k) {
+        double ox = p->obstacles[k].center.x;
+        double oy = p->obstacles[k].center.y;
+        double pad = CLEARANCE + (p->obstacles[k].is_moving ? MOVING_PAD : 0.0);
+        double R = p->obstacles[k].radius + rr + pad;
+        int cx0 = (int)floor((ox - R) / CELL);
+        int cx1 = (int)floor((ox + R) / CELL);
+        int cy0 = (int)floor((oy - R) / CELL);
+        int cy1 = (int)floor((oy + R) / CELL);
+        double R2 = R * R;
+        for (int cy = cy0; cy <= cy1; ++cy) {
+            if (cy < 0 || cy >= g_rows) continue;
+            for (int cx = cx0; cx <= cx1; ++cx) {
+                if (cx < 0 || cx >= g_cols) continue;
+                double dx = cell_cx(cx) - ox;
+                double dy = cell_cy(cy) - oy;
+                if (dx * dx + dy * dy <= R2) g_blocked[cidx(cx, cy)] = 1;
+            }
         }
     }
-    if (min_dist < 30.0 && closest < input->waypoint_count - 1) {
-        closest++;
-    }
-    int target = closest;
-    if (target < input->waypoint_count - 1) {
-        target = closest + 1;
-    }
-    return target;
 }
 
-void controller_step(const ControlInput *input, ControlOutput *output) {
-    Vec2 pos = {input->state.x, input->state.y};
-    double theta = input->state.theta;
-    double omega = input->state.omega;
-    double vx = input->state.vx;
-    double vy = input->state.vy;
-    double speed = sqrt(vx * vx + vy * vy);
-    if (input->waypoint_count == 0) {
-        output->main_throttle = 0.0;
-        output->left_booster = 0.0;
-        output->right_booster = 0.0;
-        return;
+static int nearest_free(int cx, int cy) {
+    if (cx < 0) cx = 0;
+    if (cx >= g_cols) cx = g_cols - 1;
+    if (cy < 0) cy = 0;
+    if (cy >= g_rows) cy = g_rows - 1;
+    if (in_grid(cx, cy) && !g_blocked[cidx(cx, cy)]) return cidx(cx, cy);
+    int maxr = g_cols > g_rows ? g_cols : g_rows;
+    for (int r = 1; r <= maxr; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (abs(dx) != r && abs(dy) != r) continue;
+                int nx = cx + dx, ny = cy + dy;
+                if (in_grid(nx, ny) && !g_blocked[cidx(nx, ny)]) return cidx(nx, ny);
+            }
+        }
     }
-    int target_idx = find_target_waypoint(input);
-    Vec2 target = input->waypoints[target_idx];
-    double dist_to_goal = distance(pos, input->goal);
-    double desired_angle = angle_to_target(pos, target);
-    double angle_error = normalize_angle(desired_angle - theta);
-    double Kp_angle = 5.5;
-    double Kd_angle = 3.5;
-    double torque_command = Kp_angle * angle_error - Kd_angle * omega;
-    double booster_diff = torque_command / (0.135 * 240.0);
-    double left_booster = clamp(0.5 + booster_diff / 2.0, 0.0, 1.0);
-    double right_booster = clamp(0.5 - booster_diff / 2.0, 0.0, 1.0);
-    double alignment = cos(angle_error);
-    if (alignment < 0.0) alignment = 0.0;
-    if (fabs(angle_error) > 0.5) {
-        alignment = 0.0;
+    return cidx(cx, cy);
+}
+
+static int los_clear(const PlanningProblem *p, double x0, double y0, double x1, double y1) {
+    double rr = p->rocket_radius;
+    if (x0 < rr || x0 > p->width - rr || y0 < rr || y0 > p->height - rr) return 0;
+    if (x1 < rr || x1 > p->width - rr || y1 < rr || y1 > p->height - rr) return 0;
+    double sx = x1 - x0, sy = y1 - y0;
+    double seg2 = sx * sx + sy * sy;
+    for (int k = 0; k < p->obstacle_count; ++k) {
+        double cx = p->obstacles[k].center.x;
+        double cy = p->obstacles[k].center.y;
+        double pad = LOS_MARGIN + (p->obstacles[k].is_moving ? MOVING_PAD : 0.0);
+        double R = p->obstacles[k].radius + rr + pad;
+        double t = 0.0;
+        if (seg2 > 1e-9) {
+            t = ((cx - x0) * sx + (cy - y0) * sy) / seg2;
+            if (t < 0.0) t = 0.0;
+            if (t > 1.0) t = 1.0;
+        }
+        double px = x0 + t * sx, py = y0 + t * sy;
+        double dx = px - cx, dy = py - cy;
+        if (dx * dx + dy * dy < R * R) return 0;
     }
-    double desired_speed = 80.0;
-    if (dist_to_goal < 300.0) {
-        desired_speed = 20.0 + (dist_to_goal / 300.0) * 60.0;
+    return 1;
+}
+
+void generate_trajectory(const PlanningProblem *problem, Trajectory *trajectory) {
+    g_cols = (int)(problem->width / CELL); if (g_cols > GRID_MAXCOLS) g_cols = GRID_MAXCOLS;
+    g_rows = (int)(problem->height / CELL); if (g_rows > GRID_MAXROWS) g_rows = GRID_MAXROWS;
+    if (g_cols < 1) g_cols = 1;
+    if (g_rows < 1) g_rows = 1;
+    g_cells = g_cols * g_rows;
+    build_occupancy(problem);
+    for (int i = 0; i < g_cells; ++i) {
+        g_score[i] = BIG;
+        g_from[i] = -1;
+        g_closed[i] = 0;
+        g_seen[i] = 0;
+        g_node_idx[i] = -1;
     }
-    if (dist_to_goal < 100.0) {
-        desired_speed = 10.0 + (dist_to_goal / 100.0) * 10.0;
+    g_reached_n = 0;
+    g_heap_n = 0;
+    double sx = problem->state.x, sy = problem->state.y;
+    double gx = problem->goal.x, gy = problem->goal.y;
+    int s_cell = nearest_free((int)floor(sx / CELL), (int)floor(sy / CELL));
+    int g_cell = nearest_free((int)floor(gx / CELL), (int)floor(gy / CELL));
+    int gcx = g_cell % g_cols, gcy = g_cell / g_cols;
+    g_score[s_cell] = 0.0;
+    g_seen[s_cell] = 1;
+    g_reached[g_reached_n++] = s_cell;
+    heap_push(heuristic(s_cell % g_cols, s_cell / g_cols, gcx, gcy), s_cell);
+    static const int DX[8] = { 1, -1, 0, 0, 1, 1, -1, -1 };
+    static const int DY[8] = { 0, 0, 1, -1, 1, -1, 1, -1 };
+    int found = 0;
+    double fpop;
+    while (g_heap_n > 0) {
+        int c = heap_pop(&fpop);
+        if (c < 0) break;
+        if (g_closed[c]) continue;
+        g_closed[c] = 1;
+        if (c == g_cell) { found = 1; break; }
+        int cx = c % g_cols, cy = c / g_cols;
+        for (int d = 0; d < 8; ++d) {
+            int nx = cx + DX[d], ny = cy + DY[d];
+            if (!in_grid(nx, ny)) continue;
+            int nc = cidx(nx, ny);
+            if (g_blocked[nc]) continue;
+            if (DX[d] && DY[d]) {
+                if (g_blocked[cidx(cx + DX[d], cy)] || g_blocked[cidx(cx, cy + DY[d])]) continue;
+            }
+            double step = (DX[d] && DY[d]) ? CELL * 1.41421356237 : CELL;
+            double tentative = g_score[c] + step;
+            if (tentative < g_score[nc]) {
+                g_score[nc] = tentative;
+                g_from[nc] = c;
+                if (!g_seen[nc]) {
+                    g_seen[nc] = 1;
+                    if (g_reached_n < g_cells) g_reached[g_reached_n++] = nc;
+                }
+                heap_push(tentative + heuristic(nx, ny, gcx, gcy), nc);
+            }
+        }
     }
-    if (dist_to_goal < 40.0) {
-        desired_speed = 5.0;
+    static double px[GRID_MAXCELLS];
+    static double py[GRID_MAXCELLS];
+    int n = 0;
+    if (found) {
+        int chain[GRID_MAXCELLS];
+        int m = 0, c = g_cell;
+        while (c != -1 && m < GRID_MAXCELLS) { chain[m++] = c; c = g_from[c]; }
+        for (int i = m - 1; i >= 0; --i) {
+            int cc = chain[i];
+            px[n] = cell_cx(cc % g_cols);
+            py[n] = cell_cy(cc / g_cols);
+            n++;
+        }
     }
-    double speed_error = desired_speed - speed;
-    double base_throttle = speed_error * 0.012;
-    double main_throttle = base_throttle * alignment * alignment;
-    if (alignment > 0.95 && dist_to_goal > 250.0 && speed < desired_speed) {
-        main_throttle += 0.15;
+    if (n == 0) {
+        px[0] = sx; py[0] = sy;
+        px[1] = gx; py[1] = gy;
+        n = 2;
+    } else {
+        px[0] = sx; py[0] = sy;
+        px[n - 1] = gx; py[n - 1] = gy;
     }
-    if (dist_to_goal < 120.0) {
-        main_throttle *= 0.4;
+    int wc = 0;
+    trajectory->waypoints[wc].x = px[0];
+    trajectory->waypoints[wc].y = py[0];
+    wc++;
+    int i = 0;
+    while (i < n - 1 && wc < MAX_WAYPOINTS - 1) {
+        int j = n - 1;
+        while (j > i + 1 && !los_clear(problem, px[i], py[i], px[j], py[j])) j--;
+        trajectory->waypoints[wc].x = px[j];
+        trajectory->waypoints[wc].y = py[j];
+        wc++;
+        i = j;
     }
-    if (speed > desired_speed * 1.2) {
-        main_throttle = 0.0;
+    if (wc < MAX_WAYPOINTS) {
+        if (trajectory->waypoints[wc - 1].x != gx || trajectory->waypoints[wc - 1].y != gy) {
+            trajectory->waypoints[wc].x = gx;
+            trajectory->waypoints[wc].y = gy;
+            wc++;
+        }
     }
-    if (fabs(angle_error) > 1.0) {
-        main_throttle = 0.0;
+    trajectory->waypoint_count = wc;
+    int nn = 0;
+    for (int r = 0; r < g_reached_n && nn < MAX_GRAPH_NODES; ++r) {
+        int cell = g_reached[r];
+        g_node_idx[cell] = nn;
+        trajectory->graph_nodes[nn].x = cell_cx(cell % g_cols);
+        trajectory->graph_nodes[nn].y = cell_cy(cell / g_cols);
+        nn++;
     }
-    main_throttle = clamp(main_throttle, 0.0, 1.0);
-    if (dist_to_goal < 60.0) {
-        main_throttle *= 0.15;
-        left_booster *= 0.6;
-        right_booster *= 0.6;
+    int ec = 0;
+    for (int r = 0; r < g_reached_n; ++r) {
+        int cell = g_reached[r];
+        if (g_node_idx[cell] < 0) continue;
+        int parent = g_from[cell];
+        if (parent >= 0 && g_node_idx[parent] >= 0 && ec < MAX_GRAPH_EDGES) {
+            trajectory->graph_edges[ec][0] = g_node_idx[cell];
+            trajectory->graph_edges[ec][1] = g_node_idx[parent];
+            ec++;
+        }
     }
-    if (dist_to_goal < 30.0) {
-        main_throttle *= 0.05;
-    }
-    output->main_throttle = main_throttle;
-    output->left_booster = left_booster;
-    output->right_booster = right_booster;
+    trajectory->graph_node_count = nn;
+    trajectory->graph_edge_count = ec;
 }
