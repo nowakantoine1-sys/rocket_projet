@@ -1,3 +1,18 @@
+# Build
 out/
 *.so
+*.o
+
+# Python
 __pycache__/
+*.pyc
+.venv/
+venv/
+
+# Rapports de simulation
+reports/
+
+# Système / éditeur
+.DS_Store
+.vscode/
+.idea/
